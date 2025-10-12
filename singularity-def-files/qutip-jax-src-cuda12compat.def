@@ -1,0 +1,232 @@
+Bootstrap: docker
+From: nvidia/cuda:12.4.1-cudnn-devel-ubuntu22.04
+Stage: build
+
+# =============================================================================
+# Singularity Definition: QuTiP + qutip-jax + JAX (jaxlib FROM SOURCE, CUDA 12)
+# BASE: nvidia/cuda:12.4.1-cudnn-devel-ubuntu22.04 (CUDA toolkit + cuDNN 9 inside image)
+# PYTHON: 3.11
+# JAX: 0.4.25 with jaxlib built from source against CUDA 12.4 + cuDNN 9
+# CUDNN: 9.x (toolkit-provided)
+# RUNTIME REQUIREMENTS: Host NVIDIA driver compatible with CUDA 12.4 (R550+).
+# USAGE: apptainer run --nv image.sif
+# SUMMARY:
+#   - Builds jaxlib from source using the CUDA toolkit inside the image
+#     (enables CUDA 12.x features and full control over compute capabilities).
+#   - Exposes /usr/local/cuda in PATH/LD_LIBRARY_PATH to compile and run against
+#     the in-image toolkit; --nv will still bind the host driver (libcuda).
+#   - Build-time %test is CPU-only; run GPU checks post-build with --nv.
+#   - Default runscript launches JupyterLab on port 8888 (no token).
+# =============================================================================
+
+%labels
+    APPLICATION qutip-jax-src
+    CUDA_BASE 12.4.1
+    CUDNN latest-9
+    JAX_VERSION 0.4.25
+    QUTIP_VERSION 5.2.1
+    QUTIP_JAX_VERSION 0.1.1
+    DESCRIPTION "QuTiP + qutip-jax + source-built jaxlib (CUDA 12.4.1, cuDNN 9, Pascal..Hopper)"
+
+%help
+    Source-built jaxlib (0.4.25) for CUDA 12.4.1 + cuDNN 9.
+    Run with: apptainer run --nv image.sif
+    JupyterLab on port 8888 (no token).
+
+%environment
+    # Prefer conda-first, but include CUDA toolkit for build/run against local CUDA 12.
+    export PATH=/opt/conda/bin:/usr/local/cuda/bin:$PATH
+    # Ensure CUDA libraries are visible (compat helps match host driver when using --nv).
+    export LD_LIBRARY_PATH=/usr/local/cuda/lib64:/usr/local/cuda/compat:/usr/local/lib:${LD_LIBRARY_PATH:-}
+    # Locale and container defaults
+    export LANG=en_US.UTF-8
+    export LC_ALL=en_US.UTF-8
+    export TZ=Etc/UTC
+    # Keep caches writable in containers
+    export XDG_CACHE_HOME=/tmp/.cache
+    export MPLCONFIGDIR=/tmp/mplconfig
+    # JAX defaults (set compute caps for the jaxlib build)
+    export TF_CUDA_COMPUTE_CAPABILITIES=6.1,7.0,8.0,8.6,9.0
+    export JAX_ENABLE_X64=1
+    export PYTHONUNBUFFERED=1
+    export PYTHONNOUSERSITE=1
+    export CONDA_DEFAULT_ENV=base
+
+%runscript
+    #!/bin/bash
+    set -e
+    # Provide convenience entrypoints (bash/python/jupyter). Default to Jupyter with no token
+    # for easy use on clusters with port forwarding; rely on outer security.
+    case "$1" in
+    bash|/bin/bash) shift; exec /bin/bash "$@";;
+    python) shift; exec python "$@";;
+    jupyter) shift; exec jupyter lab --ip=0.0.0.0 --port=8888 --no-browser --allow-root \
+        --NotebookApp.token='' --ServerApp.token='' "$@";;
+    "") exec jupyter lab --ip=0.0.0.0 --port=8888 --no-browser --allow-root \
+            --NotebookApp.token='' --ServerApp.token='';;
+      *) exec "$@";;
+    esac
+
+%post
+    # /bin/sh (dash) lacks -o pipefail; use safe flags only
+    set -eux
+    export PIP_DISABLE_PIP_VERSION_CHECK=1
+    export DEBIAN_FRONTEND=noninteractive
+    ln -fs /usr/share/zoneinfo/Etc/UTC /etc/localtime
+    echo 'Etc/UTC' > /etc/timezone
+
+    apt-get update
+    apt-get install -y --no-install-recommends \
+        git curl ca-certificates build-essential pkg-config \
+        wget unzip zip rsync patchelf gnupg locales tzdata \
+        openmpi-bin libopenmpi-dev \
+        openjdk-11-jdk-headless \
+        nano bash-completion zsh
+    dpkg-reconfigure -f noninteractive tzdata || true
+    locale-gen en_US.UTF-8 || true
+
+    # Use Miniforge for a small, reproducible Python stack from conda-forge (Python 3.11 OK for CUDA12).
+    CONDA_DIR=/opt/conda
+    CONDA_URL="https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-Linux-x86_64.sh"
+    curl -fsSL "$CONDA_URL" -o /tmp/miniforge.sh
+    bash /tmp/miniforge.sh -b -p "$CONDA_DIR"
+    rm /tmp/miniforge.sh
+    export PATH="$CONDA_DIR/bin:$PATH"
+    "$CONDA_DIR/bin/conda" config --add channels conda-forge
+    "$CONDA_DIR/bin/conda" config --set channel_priority strict
+    "$CONDA_DIR/bin/conda" install -y python=3.11 pip
+    # Keep pip version stable for reproducibility.
+    "$CONDA_DIR/bin/python" -m pip install --upgrade pip==24.2
+
+    # Core scientific stack chosen for compatibility with jax==0.4.25.
+    "$CONDA_DIR/bin/python" -m pip install --no-cache-dir \
+        numpy==1.26.4 \
+        scipy==1.11.4 \
+        pandas==2.2.2 \
+        matplotlib==3.8.4 \
+        seaborn==0.13.2 \
+        scienceplots==2.1.1 \
+        tqdm==4.66.5 \
+        ml-dtypes==0.2.0 \
+        packaging wheel setuptools build
+
+    # Build jaxlib from source against CUDA 12.4 + cuDNN 9 included in the base image.
+    export JAX_VERSION=0.4.25
+    export JAXLIB_TAG=jaxlib-v0.4.25
+    export TF_CUDA_COMPUTE_CAPABILITIES=6.1,7.0,8.0,8.6,9.0
+    export JAX_ENABLE_X64=1
+    # Reuse existing /tmp/jax repo and wheels if present to speed iterative builds.
+    if compgen -G "/tmp/jax/dist/jaxlib-${JAX_VERSION}*.whl" > /dev/null; then
+        echo "Found existing jaxlib wheel in /tmp/jax/dist; skipping rebuild."
+    else
+        if [ -d /tmp/jax/.git ]; then
+            echo "Reusing existing /tmp/jax; checking out ${JAXLIB_TAG}"
+            git -C /tmp/jax fetch --tags --quiet || true
+            git -C /tmp/jax checkout --force ${JAXLIB_TAG}
+            git -C /tmp/jax reset --hard --quiet
+        else
+            echo "Cloning jax ${JAXLIB_TAG} into /tmp/jax"
+            git clone --branch ${JAXLIB_TAG} --depth 1 https://github.com/google/jax.git /tmp/jax
+        fi
+        cd /tmp/jax
+        "$CONDA_DIR/bin/python" -m pip install --no-cache-dir absl-py
+        "$CONDA_DIR/bin/python" build/build.py --enable_cuda --cuda_path=/usr/local/cuda --cudnn_path=/usr
+    fi
+    # Install the built wheel from /tmp/jax/dist (handles dev suffix and manylinux tag).
+    WHEEL=""
+    for cand in /tmp/jax/dist/jaxlib-${JAX_VERSION}*.whl; do
+        [ -f "$cand" ] && WHEEL="$cand" && break
+    done
+    if [ -z "${WHEEL:-}" ]; then
+        for cand in /tmp/jax/dist/jaxlib-*.whl; do
+            [ -f "$cand" ] && WHEEL="$cand" && break
+        done
+    fi
+    test -n "${WHEEL:-}" || (echo "ERROR: jaxlib wheel not found in /tmp/jax/dist" && exit 1)
+    echo "Installing jaxlib wheel: ${WHEEL}"
+    "$CONDA_DIR/bin/python" -m pip install --no-deps --force-reinstall "$WHEEL"
+    "$CONDA_DIR/bin/python" -m pip install --no-deps jax==${JAX_VERSION}
+    # Runtime dependency required by jax at import time when installed with --no-deps.
+    "$CONDA_DIR/bin/python" -m pip install --no-cache-dir opt_einsum
+
+    # QuTiP + qutip-jax, installed with --no-deps to avoid conflicting jax pulls.
+    export QUTIP_VERSION=5.2.1
+    # Reuse /tmp/qutip if present; ensure correct tag.
+    if [ -d /tmp/qutip/.git ]; then
+        git -C /tmp/qutip fetch --tags --quiet || true
+        git -C /tmp/qutip checkout --force v${QUTIP_VERSION}
+        git -C /tmp/qutip reset --hard --quiet
+    else
+        git clone --branch v${QUTIP_VERSION} --depth 1 https://github.com/qutip/qutip.git /tmp/qutip
+    fi
+    "$CONDA_DIR/bin/python" -m pip install --no-deps /tmp/qutip
+    export QUTIP_JAX_VERSION=0.1.1
+    # Reuse /tmp/qutip-jax if present; ensure correct tag.
+    if [ -d /tmp/qutip-jax/.git ]; then
+        git -C /tmp/qutip-jax fetch --tags --quiet || true
+        git -C /tmp/qutip-jax checkout --force v${QUTIP_JAX_VERSION}
+        git -C /tmp/qutip-jax reset --hard --quiet
+    else
+        git clone --branch v${QUTIP_JAX_VERSION} --depth 1 https://github.com/qutip/qutip-jax.git /tmp/qutip-jax
+    fi
+    "$CONDA_DIR/bin/python" -m pip install --no-deps /tmp/qutip-jax
+
+    # Optional JAX ecosystem
+    "$CONDA_DIR/bin/python" -m pip install --no-cache-dir --no-deps \
+        equinox==0.11.3 \
+        diffrax==0.4.0 \
+        lineax==0.0.4 \
+        jaxtyping==0.2.33
+
+    # Jupyter stack
+    "$CONDA_DIR/bin/python" -m pip install --no-cache-dir \
+        jupyterlab==4.2.5 \
+        ipykernel ipython notebook
+
+    # Distributed / kernels / MPI / HDF5 extras
+    "$CONDA_DIR/bin/python" -m pip install --no-cache-dir \
+        ipyparallel \
+        mpi4py \
+        h5py
+    # Register ipyparallel (creates profile if absent); enable server extension on Jupyter 7+.
+    "$CONDA_DIR/bin/ipython" profile create || true
+    "$CONDA_DIR/bin/jupyter" server extension enable ipyparallel || true
+
+    # Verify versions at build-time (do not touch CUDA runtime).
+    "$CONDA_DIR/bin/python" - <<'EOF'
+import jax, jaxlib, numpy, qutip, qutip_jax
+print("JAX:", jax.__version__)
+print("jaxlib:", jaxlib.__version__)
+print("NumPy:", numpy.__version__)
+print("QuTiP:", qutip.__version__, "qutip-jax:", qutip_jax.__version__)
+EOF
+
+    # Cleanup (keep /tmp/jax, /tmp/qutip, /tmp/qutip-jax to possibly reuse on next build).
+    conda clean -afy || true
+    rm -rf /root/.cache/pip
+    find /opt/conda -name '__pycache__' -type d -exec rm -rf {} +
+    # APT cleanup (retain curl, wget, rsync for runtime).
+    apt-get purge -y openjdk-11-jdk-headless || true
+    apt-get autoremove -y --purge || true
+    apt-get clean
+    rm -rf /var/lib/apt/lists/*
+
+%test
+    # Build-time test must not rely on GPU, because apptainer build does not receive --nv.
+    # Force CPU backend to avoid initializing CUDA/cuDNN during the build.
+    export JAX_PLATFORMS=cpu
+    python - <<'EOF'
+import jax, jaxlib, numpy
+assert jax.__version__=="0.4.25"
+assert numpy.__version__=="1.26.4"
+print("cuda build:", getattr(jaxlib.version, "__cuda_version__", "CPU-only"))
+print("backend:", jax.default_backend())
+print("devices:", jax.devices())
+print("TEST OK (build-time)")
+EOF
+    # Runtime GPU check (run separately, not here):
+    #   apptainer run --nv image.sif python -c "import jax, jaxlib; print(jaxlib.version.__cuda_version__); print(jax.devices()); print(jax.default_backend())"
+
+%apprun jupyter
+    # Separate apprun alias to launch Jupyter quickly.
+    exec jupyter lab --ip=0.0.0.0 --port=8888 --no-browser --allow-root --NotebookApp.token='' --ServerApp.token=''

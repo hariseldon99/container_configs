@@ -1,0 +1,167 @@
+# =============================================================================
+# Singularity Definition: QuTiP + qutip-jax + JAX (CUDA11 via pip wheels)
+# BASE: Ubuntu 22.04 (no CUDA toolkit baked into image)
+# PYTHON: 3.10
+# JAX: 0.4.25 (jax[cuda11_pip]) with CUDA 11.x user-space libs installed from pip
+# CUDNN: 8.x (pinned < 9 for jaxlib 0.4.25 compatibility)
+# RUNTIME REQUIREMENTS: Host NVIDIA driver compatible with CUDA 11.8 (R520+).
+# USAGE: apptainer run --nv image.sif
+# SUMMARY:
+#   - Installs CUDA user-space libraries (cublas, cupti, cufft, cusolver, cusparse,
+#     cudnn, nccl, runtime) via Python wheels; no system CUDA toolkit inside.
+#   - Keeps LD_LIBRARY_PATH minimal so --nv can bind the host driver/libcuda correctly.
+#   - Build-time %test is CPU-only; run GPU checks post-build with --nv.
+#   - Default runscript launches JupyterLab on port 8888 (no token).
+# =============================================================================
+Bootstrap: docker
+From: ubuntu:22.04
+
+%labels
+    APPLICATION qutip-jax
+    CUDA_BASE 11.7.1
+    CUDNN 8
+    JAX_VERSION 0.4.25
+    QUTIP_VERSION 5.2.1
+    QUTIP_JAX_VERSION 0.1.1
+    DESCRIPTION "QuTiP + qutip-jax + JAX (prebuilt CUDA11 wheel, no source build)"
+
+%help
+    JAX (0.4.25) GPU via prebuilt CUDA11 wheel (bundles CUDA runtime).
+    Works on clusters with only NVIDIA driver available. Run with: apptainer run --nv image.sif
+
+%environment
+    # Keep PATH minimal: no /usr/local/cuda here so --nv can bind host driver/tooling cleanly.
+    export PATH=/opt/conda/bin:$PATH
+    # Avoid pre-setting CUDA paths; let --nv-provided driver win at runtime.
+    export LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}
+    # Make locale/caches writable in typical HPC temp areas (some homes are read-only on compute).
+    export LANG=en_US.UTF-8
+    export LC_ALL=en_US.UTF-8
+    export TZ=Etc/UTC
+    export XDG_CACHE_HOME=/tmp/.cache
+    export MPLCONFIGDIR=/tmp/mplconfig
+    # Enable 64-bit floats by default for JAX to match scientific expectations.
+    export JAX_ENABLE_X64=1
+    # Quality of life for CLI apps and reproducibility in containers.
+    export PYTHONUNBUFFERED=1
+    export PYTHONNOUSERSITE=1
+    export CONDA_DEFAULT_ENV=base
+
+%runscript
+    #!/bin/bash
+    set -e
+    # Provide convenience entrypoints (bash/python/jupyter). Default to Jupyter with no token
+    # for easy use on clusters with port forwarding; rely on outer security.
+    case "$1" in
+    bash|/bin/bash) shift; exec /bin/bash "$@";;
+    python) shift; exec python "$@";;
+    jupyter) shift; exec jupyter lab --ip=0.0.0.0 --port=8888 --no-browser --allow-root \
+                        --NotebookApp.token='' --ServerApp.token='' "$@";;
+      *) exec jupyter lab --ip=0.0.0.0 --port=8888 --no-browser --allow-root \
+            --NotebookApp.token='' --ServerApp.token='';;
+    esac
+
+%post
+    set -eux
+    export DEBIAN_FRONTEND=noninteractive
+    ln -fs /usr/share/zoneinfo/Etc/UTC /etc/localtime
+    echo 'Etc/UTC' > /etc/timezone
+
+    apt-get update
+    apt-get install -y --no-install-recommends \
+        ca-certificates curl git locales tzdata \
+        build-essential pkg-config \
+        openmpi-bin libopenmpi-dev \
+        nano bash-completion zsh
+    dpkg-reconfigure -f noninteractive tzdata || true
+    locale-gen en_US.UTF-8 || true
+
+    # Use Miniforge for a small, reproducible Python stack from conda-forge.
+    # Pin Python to 3.10 because CUDA11 jaxlib wheels for 0.4.25 are not available on 3.11+.
+    CONDA_DIR=/opt/conda
+    curl -fsSL https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-Linux-x86_64.sh -o /tmp/miniforge.sh
+    bash /tmp/miniforge.sh -b -p "$CONDA_DIR"
+    rm -f /tmp/miniforge.sh
+    export PATH="$CONDA_DIR/bin:$PATH"
+    conda config --add channels conda-forge
+    conda config --set channel_priority strict
+    conda install -y python=3.10 pip
+    # Keep pip version stable for reproducibility.
+    python -m pip install --upgrade pip==24.2
+    export PIP_DISABLE_PIP_VERSION_CHECK=1
+
+    # Core scientific stack versions chosen for compatibility with jax 0.4.25 on py310.
+    python -m pip install --no-cache-dir \
+        numpy==1.26.4 \
+        scipy==1.11.4 \
+        pandas==2.2.2 \
+        matplotlib==3.8.4 \
+        seaborn==0.13.2 \
+        scienceplots==2.1.1 \
+        tqdm==4.66.5 \
+        ml-dtypes==0.2.0 \
+        packaging wheel setuptools
+
+    # Install JAX with CUDA11 user-space libraries from pip. This bundles CUDA libs
+    # (cublas, cudnn, cufft, nccl, etc.) into the image and only requires the host driver.
+    # Pin cuDNN to <9 because jaxlib 0.4.25 is not compatible with cuDNN 9.x.
+    python -m pip install --no-cache-dir \
+    'jax[cuda11_pip]==0.4.25' \
+    'nvidia-cudnn-cu11>=8.9,<9' \
+    -f https://storage.googleapis.com/jax-releases/jax_cuda_releases.html
+
+    # Install QuTiP and qutip-jax without pulling in alternate jax/jaxlib via dependencies.
+    python -m pip install --no-cache-dir --no-deps qutip==5.2.1 qutip-jax==0.1.1
+    # Optional: a small JAX ecosystem matched to jax==0.4.25.
+    python -m pip install --no-cache-dir \
+    equinox==0.11.3 diffrax==0.4.0 lineax==0.0.4 jaxtyping==0.2.33
+
+    # Sanity check at build-time: verify the installed jaxlib is a CUDA build,
+    # but do NOT try to enumerate GPUs here (no --nv during build).
+    python - <<'EOF'
+import jax, jaxlib, numpy
+print("JAX:", jax.__version__, "jaxlib:", jaxlib.__version__, "NumPy:", numpy.__version__)
+print("jaxlib build:", getattr(jaxlib.version, "__cuda_version__", "CPU-only"))
+EOF
+    # Jupyter stack
+    python -m pip install --no-cache-dir \
+        jupyterlab==4.2.5 \
+        ipykernel ipython notebook
+    # Pin httpx for JupyterLab 4.2.x PyPI extension manager compatibility.
+    python -m pip install --no-cache-dir 'httpx<0.28'
+
+    # Distributed / kernels / MPI / HDF5 extras
+    python -m pip install --no-cache-dir \
+        ipyparallel \
+        mpi4py \
+        h5py
+    # Register ipyparallel (creates profile if absent); enable server extension on Jupyter 7+.
+    ipython profile create || true
+    jupyter server extension enable ipyparallel || true
+    
+    # Trim caches to keep the image smaller.
+    conda clean -afy || true
+    rm -rf /root/.cache/pip
+    find /opt/conda -name '__pycache__' -type d -exec rm -rf {} +
+    apt-get clean
+    rm -rf /var/lib/apt/lists/*
+
+%test
+    # Build-time test must not rely on GPU, because apptainer build does not receive --nv.
+    # Force CPU backend to avoid initializing CUDA/cuDNN during the build.
+    export JAX_PLATFORMS=cpu
+    python - <<'EOF'
+import jax, jaxlib, numpy
+assert jax.__version__=="0.4.25"
+assert numpy.__version__=="1.26.4"
+print("cuda build:", getattr(jaxlib.version, "__cuda_version__", "CPU-only"))
+print("backend:", jax.default_backend())
+print("devices:", jax.devices())
+print("TEST OK (build-time)")
+EOF
+    # Runtime GPU check (run separately, not here):
+    #   apptainer run --nv image.sif python -c "import jax, jaxlib; print(jaxlib.version.__cuda_version__); print(jax.devices()); print(jax.default_backend())"
+
+%apprun jupyter
+    # Separate apprun alias to launch Jupyter quickly.
+    exec jupyter lab --ip=0.0.0.0 --port=8888 --no-browser --allow-root --NotebookApp.token='' --ServerApp.token=''
