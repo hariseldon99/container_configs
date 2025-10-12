@@ -14,10 +14,9 @@ Key directories:
 - Conda envs, scripts, notebooks: [conda_env_files/](conda_env_files)
   - GROMACS compiled stack: [conda_env_files/gromacs_compiled.yml](conda_env_files/gromacs_compiled.yml)
   - GROMACS conda env: [conda_env_files/gromacs.yml](conda_env_files/gromacs.yml)
-  - WSL setup helper: [conda_env_files/gromacs_setup_wsl.sh](conda_env_files/gromacs_setup_wsl.sh)
   - Qiskit env + demo: [conda_env_files/qiskit_condaenv.yml](conda_env_files/qiskit_condaenv.yml), [conda_env_files/qiskit_activate.ipynb](conda_env_files/qiskit_activate.ipynb)
   - Quimb env + demo: [conda_env_files/quimb_cpuonly_4gpu_install_pytorch_manually.yml](conda_env_files/quimb_cpuonly_4gpu_install_pytorch_manually.yml), [conda_env_files/quimb_test.ipynb](conda_env_files/quimb_test.ipynb)
-  - Additional envs: [conda_env_files/AMDock_condaenv.yml](conda_env_files/AMDock_condaenv.yml), [conda_env_files/distributed_condaenv.yml](conda_env_files/distributed_condaenv.yml), [conda_env_files/hpc_condaenv.yml](conda_env_files/hpc_condaenv.yml), [conda_env_files/mdanalysis-dev.yml](conda_env_files/mdanalysis-dev.yml), [conda_env_files/openfermion_cuda11x.yml](conda_env_files/openfermion_cuda11x.yml), [conda_env_files/openfermion_cuda12x.yml](conda_env_files/openfermion_cuda12x.yml), [conda_env_files/quspin_condaenv.yml](conda_env_files/quspin_condaenv.yml)
+  - Additional envs: [conda_env_files/AMDock_condaenv.yml](conda_env_files/AMDock_condaenv.yml), [conda_env_files/distributed_condaenv.yml](conda_env_files/distributed_condaenv.yml), [conda_env_files/hpc_condaenv.yml](conda_env_files/hpc_condaenv.yml), [conda_env_files/openfermion_cuda11x.yml](conda_env_files/openfermion_cuda11x.yml), [conda_env_files/openfermion_cuda12x.yml](conda_env_files/openfermion_cuda12x.yml), [conda_env_files/quspin_condaenv.yml](conda_env_files/quspin_condaenv.yml)
 
 ## Prerequisites
 
@@ -82,13 +81,6 @@ sed '/^prefix:/d' conda_env_files/quimb_cpuonly_4gpu_install_pytorch_manually.ym
 
 # AMDock
 sed '/^prefix:/d' conda_env_files/AMDock_condaenv.yml | mamba env create -n amdock -f -
-```
-
-WSL helper:
-
-```sh
-# Installs Miniforge and sets up a 'gromacs' env on WSL
-bash conda_env_files/gromacs_setup_wsl.sh
 ```
 
 ## Notebooks
