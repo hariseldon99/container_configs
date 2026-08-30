@@ -1,0 +1,15 @@
+name: distributed-complex-ompi
+channels:
+  - conda-forge
+  - defaults
+dependencies:
+  - python=3.12
+  - openmpi
+  - petsc=*=*complex*
+  - slepc=*=*complex*
+  - mpi4py
+  - petsc4py
+  - slepc4py
+  - h5py
+  - openfermion
+  - pyqt  
